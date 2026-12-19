@@ -1,0 +1,11 @@
+{
+  "interval_ms": 150,
+  "char_delay_ms": 0,
+  "initial_delay_ms": 1000,
+  "start_running": false,
+  "press_enter": false,
+  "repeat_count": 0,
+  "pushMode": true,
+  "light": true,
+  "keyboard_layout": "en_US"
+}

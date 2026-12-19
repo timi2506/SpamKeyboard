@@ -1,3 +1,4 @@
+#include <Adafruit_NeoPixel.h>
 #include <Arduino.h>
 #include <ArduinoJson.h>
 #include <EEPROM.h>
@@ -14,6 +15,7 @@ struct Config {
   bool pressEnter = false;
   uint32_t repeatCount = 0;
   bool pushMode = false;
+  bool light = true;
   String keyboardLayout = "en_US";
 };
 
@@ -34,15 +36,23 @@ enum TypingPhase {
 
 static const char *PAYLOAD_PATH = "/payload.txt";
 static const char *CONFIG_PATH = "/config.json";
+static const char *EXAMPLE_CONFIG_PATH = "/config.example.json";
 static const char *DEFAULT_PAYLOAD = "UwU ";
 static const uint32_t STATE_MAGIC = 0x53504B31UL;
 static const size_t EEPROM_SIZE = 256;
 static const uint32_t DEBOUNCE_MS = 50;
-static const uint32_t BOOTSEL_POLL_MS = 10;
+static const uint32_t BOOTSEL_POLL_MS = 5;
+static const uint8_t LED_PIN = 16;
+static const uint8_t LED_BRIGHTNESS = 40;
+
+static Adafruit_NeoPixel statusLed(1, LED_PIN, NEO_RGB + NEO_KHZ800);
+static bool ledInitialized = false;
+static uint32_t lastLedColor = 0xFFFFFFFFUL;
 
 static Config config;
 static String payloadText = DEFAULT_PAYLOAD;
 static const uint8_t *activeLayout = KeyboardLayout_en_US;
+static bool configParseError = false;
 
 static volatile bool fsBusy = false;
 static volatile bool driveConnected = false;
@@ -57,9 +67,8 @@ static size_t payloadIndex = 0;
 static uint32_t completedRepeats = 0;
 static bool sentTokenInRepeat = false;
 
-static bool lastRawBootsel = false;
 static bool stableBootsel = false;
-static uint32_t lastDebounceMs = 0;
+static uint32_t lastBootselChangeMs = 0;
 static uint32_t lastBootselPollMs = 0;
 
 static void onUsbPlug(uint32_t data) {
@@ -80,6 +89,34 @@ static bool onDriveReady(uint32_t data) {
   return !fsBusy;
 }
 
+static void updateStatusLed() {
+  uint8_t r = 0;
+  uint8_t g = 0;
+  uint8_t b = 0;
+  if (config.light) {
+    if (configParseError) {
+      r = 255;
+      g = 0;
+      b = 0;
+    } else if (running) {
+      r = 0;
+      g = 255;
+      b = 0;
+    } else {
+      r = 0;
+      g = 60;
+      b = 255;
+    }
+  }
+  uint32_t packed = (static_cast<uint32_t>(r) << 16) | (static_cast<uint32_t>(g) << 8) | static_cast<uint32_t>(b);
+  if (!ledInitialized || (packed != lastLedColor)) {
+    statusLed.setPixelColor(0, r, g, b);
+    statusLed.show();
+    lastLedColor = packed;
+    ledInitialized = true;
+  }
+}
+
 static bool readBoolField(JsonVariantConst value, bool fallback) {
   if (value.is<bool>()) {
     return value.as<bool>();
@@ -91,12 +128,23 @@ static bool readBoolField(JsonVariantConst value, bool fallback) {
     String s = value.as<const char *>();
     s.trim();
     s.toLowerCase();
-    if ((s == "true") || (s == "1") || (s == "yes")) {
+    if ((s == "true") || (s == "1") || (s == "yes") || (s == "on")) {
       return true;
     }
-    if ((s == "false") || (s == "0") || (s == "no")) {
+    if ((s == "false") || (s == "0") || (s == "no") || (s == "off")) {
       return false;
     }
+  }
+  return fallback;
+}
+
+static uint32_t readUintField(JsonVariantConst value, uint32_t fallback) {
+  if (value.is<uint32_t>()) {
+    return value.as<uint32_t>();
+  }
+  if (value.is<int>()) {
+    int v = value.as<int>();
+    return (v >= 0) ? static_cast<uint32_t>(v) : fallback;
   }
   return fallback;
 }
@@ -161,6 +209,27 @@ static void syncRunningStateFromStorage() {
   running = (state.active != 0);
 }
 
+static void writeConfigTemplate(const char *path, bool examplePushMode) {
+  File file = FatFS.open(path, "w");
+  if (!file) {
+    return;
+  }
+  JsonDocument doc;
+  doc["interval_ms"] = 150;
+  doc["char_delay_ms"] = 0;
+  doc["initial_delay_ms"] = 1000;
+  doc["start_running"] = !examplePushMode;
+  doc["press_enter"] = false;
+  doc["repeat_count"] = 0;
+  doc["pushMode"] = examplePushMode;
+  doc["light"] = true;
+  doc["keyboard_layout"] = "en_US";
+  serializeJsonPretty(doc, file);
+  file.println();
+  file.flush();
+  file.close();
+}
+
 static void ensureDefaultFiles() {
   if (!FatFS.exists(PAYLOAD_PATH)) {
     File file = FatFS.open(PAYLOAD_PATH, "w");
@@ -171,50 +240,75 @@ static void ensureDefaultFiles() {
     }
   }
   if (!FatFS.exists(CONFIG_PATH)) {
-    File file = FatFS.open(CONFIG_PATH, "w");
-    if (file) {
-      JsonDocument doc;
-      doc["interval_ms"] = 150;
-      doc["char_delay_ms"] = 0;
-      doc["initial_delay_ms"] = 1000;
-      doc["start_running"] = true;
-      doc["press_enter"] = false;
-      doc["repeat_count"] = 0;
-      doc["pushMode"] = false;
-      doc["keyboard_layout"] = "en_US";
-      serializeJsonPretty(doc, file);
-      file.println();
-      file.flush();
-      file.close();
-    }
+    writeConfigTemplate(CONFIG_PATH, false);
+  }
+  if (!FatFS.exists(EXAMPLE_CONFIG_PATH)) {
+    writeConfigTemplate(EXAMPLE_CONFIG_PATH, true);
   }
 }
 
 static void loadConfig() {
   config = Config();
+  configParseError = false;
   File file = FatFS.open(CONFIG_PATH, "r");
   if (!file) {
     return;
   }
-  JsonDocument doc;
-  DeserializationError err = deserializeJson(doc, file);
+  String raw = "";
+  size_t len = file.size();
+  if (len > 0) {
+    raw.reserve(len);
+    while (file.available()) {
+      int b = file.read();
+      if (b < 0) {
+        break;
+      }
+      raw += static_cast<char>(b);
+    }
+  }
   file.close();
-  if (err) {
+
+  if ((raw.length() >= 3) &&
+      (static_cast<uint8_t>(raw.charAt(0)) == 0xEF) &&
+      (static_cast<uint8_t>(raw.charAt(1)) == 0xBB) &&
+      (static_cast<uint8_t>(raw.charAt(2)) == 0xBF)) {
+    raw = raw.substring(3);
+  }
+
+  JsonDocument doc;
+  DeserializationError err = deserializeJson(doc, raw);
+  if (err || !doc.is<JsonObject>()) {
+    configParseError = true;
     return;
   }
-  config.intervalMs = doc["interval_ms"] | config.intervalMs;
-  config.charDelayMs = doc["char_delay_ms"] | config.charDelayMs;
-  config.initialDelayMs = doc["initial_delay_ms"] | config.initialDelayMs;
-  config.startRunning = readBoolField(doc["start_running"], config.startRunning);
-  config.pressEnter = readBoolField(doc["press_enter"], config.pressEnter);
-  config.repeatCount = doc["repeat_count"] | config.repeatCount;
-  if (!doc["pushMode"].isNull()) {
-    config.pushMode = readBoolField(doc["pushMode"], config.pushMode);
-  } else if (!doc["push_mode"].isNull()) {
-    config.pushMode = readBoolField(doc["push_mode"], config.pushMode);
-  }
-  if (doc["keyboard_layout"].is<const char *>()) {
-    config.keyboardLayout = doc["keyboard_layout"].as<const char *>();
+
+  JsonObjectConst obj = doc.as<JsonObjectConst>();
+  for (JsonPairConst kv : obj) {
+    String key = kv.key().c_str();
+    key.trim();
+    key.toLowerCase();
+    JsonVariantConst val = kv.value();
+    if ((key == "interval_ms") || (key == "intervalms")) {
+      config.intervalMs = readUintField(val, config.intervalMs);
+    } else if ((key == "char_delay_ms") || (key == "chardelayms")) {
+      config.charDelayMs = readUintField(val, config.charDelayMs);
+    } else if ((key == "initial_delay_ms") || (key == "initialdelayms")) {
+      config.initialDelayMs = readUintField(val, config.initialDelayMs);
+    } else if ((key == "start_running") || (key == "startrunning")) {
+      config.startRunning = readBoolField(val, config.startRunning);
+    } else if ((key == "press_enter") || (key == "pressenter")) {
+      config.pressEnter = readBoolField(val, config.pressEnter);
+    } else if ((key == "repeat_count") || (key == "repeatcount")) {
+      config.repeatCount = readUintField(val, config.repeatCount);
+    } else if ((key == "pushmode") || (key == "push_mode")) {
+      config.pushMode = readBoolField(val, config.pushMode);
+    } else if ((key == "light") || (key == "led")) {
+      config.light = readBoolField(val, config.light);
+    } else if ((key == "keyboard_layout") || (key == "keyboardlayout") || (key == "layout")) {
+      if (val.is<const char *>()) {
+        config.keyboardLayout = val.as<const char *>();
+      }
+    }
   }
 }
 
@@ -262,6 +356,7 @@ static void startPushTrigger(uint32_t now) {
   phase = PHASE_TYPING;
   phaseStartMs = now;
   lastActionMs = now;
+  updateStatusLed();
 }
 
 static void toggleRunning(uint32_t now) {
@@ -283,6 +378,7 @@ static void toggleRunning(uint32_t now) {
     phaseStartMs = now;
     lastActionMs = now;
   }
+  updateStatusLed();
 }
 
 static void updateBootsel(uint32_t now) {
@@ -290,23 +386,22 @@ static void updateBootsel(uint32_t now) {
     return;
   }
   lastBootselPollMs = now;
-  bool reading = BOOTSEL;
-  if (reading != lastRawBootsel) {
-    lastDebounceMs = now;
-    lastRawBootsel = reading;
+  if ((now - lastBootselChangeMs) < DEBOUNCE_MS) {
+    return;
   }
-  if ((now - lastDebounceMs) >= DEBOUNCE_MS) {
-    if (reading != stableBootsel) {
-      stableBootsel = reading;
-      if (config.pushMode) {
-        if (stableBootsel) {
-          startPushTrigger(now);
-        } else if (running && (phase == PHASE_INTERVAL_WAIT)) {
-          running = false;
-        }
-      } else if (stableBootsel) {
-        toggleRunning(now);
+  bool reading = BOOTSEL;
+  if (reading != stableBootsel) {
+    stableBootsel = reading;
+    lastBootselChangeMs = now;
+    if (config.pushMode) {
+      if (stableBootsel) {
+        startPushTrigger(now);
+      } else if (running && (phase == PHASE_INTERVAL_WAIT)) {
+        running = false;
+        updateStatusLed();
       }
+    } else if (stableBootsel) {
+      toggleRunning(now);
     }
   }
 }
@@ -329,6 +424,7 @@ static void handleUsbReload(uint32_t now) {
     }
     syncRunningStateFromStorage();
     resetTypingState(now, true);
+    updateStatusLed();
   }
   needsReload = false;
   fsBusy = false;
@@ -699,10 +795,12 @@ static void finishRepetition() {
   completedRepeats++;
   if ((config.repeatCount > 0) && (completedRepeats >= config.repeatCount)) {
     running = false;
+    updateStatusLed();
     return;
   }
   if (config.pushMode && !stableBootsel) {
     running = false;
+    updateStatusLed();
     return;
   }
   phase = PHASE_INTERVAL_WAIT;
@@ -715,6 +813,7 @@ static void updateTyping(uint32_t now) {
   }
   if ((config.repeatCount > 0) && (completedRepeats >= config.repeatCount)) {
     running = false;
+    updateStatusLed();
     return;
   }
   if ((payloadText.length() == 0) && !config.pressEnter) {
@@ -803,6 +902,7 @@ static void updateTyping(uint32_t now) {
     case PHASE_INTERVAL_WAIT:
       if (config.pushMode && !stableBootsel) {
         running = false;
+        updateStatusLed();
         break;
       }
       if ((now - phaseStartMs) >= config.intervalMs) {
@@ -816,6 +916,11 @@ static void updateTyping(uint32_t now) {
 }
 
 void setup() {
+  statusLed.begin();
+  statusLed.setBrightness(LED_BRIGHTNESS);
+  statusLed.clear();
+  statusLed.show();
+
   EEPROM.begin(EEPROM_SIZE);
 
   fsBusy = true;
@@ -840,10 +945,10 @@ void setup() {
 
   uint32_t now = millis();
   lastBootselPollMs = now;
-  lastDebounceMs = now;
-  lastRawBootsel = false;
+  lastBootselChangeMs = now - DEBOUNCE_MS;
   stableBootsel = false;
   resetTypingState(now, true);
+  updateStatusLed();
 }
 
 void loop() {
@@ -851,4 +956,5 @@ void loop() {
   handleUsbReload(now);
   updateBootsel(now);
   updateTyping(now);
+  updateStatusLed();
 }

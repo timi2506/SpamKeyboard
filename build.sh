@@ -25,6 +25,11 @@ if ! arduino-cli lib list | awk '{print $1}' | grep -qx "ArduinoJson"; then
   arduino-cli lib install ArduinoJson
 fi
 
+if ! arduino-cli lib list | grep -Fq "Adafruit NeoPixel"; then
+  arduino-cli lib update-index
+  arduino-cli lib install "Adafruit NeoPixel"
+fi
+
 rm -rf "${BUILD_DIR}"
 mkdir -p "${BUILD_DIR}"
 
