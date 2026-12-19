@@ -13,6 +13,7 @@ struct Config {
   bool startRunning = true;
   bool pressEnter = false;
   uint32_t repeatCount = 0;
+  bool pushMode = false;
   String keyboardLayout = "en_US";
 };
 
@@ -140,6 +141,10 @@ static void saveActiveState(bool active) {
 }
 
 static void syncRunningStateFromStorage() {
+  if (config.pushMode) {
+    running = false;
+    return;
+  }
   PersistentState state;
   EEPROM.get(0, state);
   uint8_t cfgStart = config.startRunning ? 1 : 0;
@@ -175,6 +180,7 @@ static void ensureDefaultFiles() {
       doc["start_running"] = true;
       doc["press_enter"] = false;
       doc["repeat_count"] = 0;
+      doc["pushMode"] = false;
       doc["keyboard_layout"] = "en_US";
       serializeJsonPretty(doc, file);
       file.println();
@@ -202,6 +208,11 @@ static void loadConfig() {
   config.startRunning = readBoolField(doc["start_running"], config.startRunning);
   config.pressEnter = readBoolField(doc["press_enter"], config.pressEnter);
   config.repeatCount = doc["repeat_count"] | config.repeatCount;
+  if (!doc["pushMode"].isNull()) {
+    config.pushMode = readBoolField(doc["pushMode"], config.pushMode);
+  } else if (!doc["push_mode"].isNull()) {
+    config.pushMode = readBoolField(doc["push_mode"], config.pushMode);
+  }
   if (doc["keyboard_layout"].is<const char *>()) {
     config.keyboardLayout = doc["keyboard_layout"].as<const char *>();
   }
@@ -239,6 +250,20 @@ static void resetTypingState(uint32_t now, bool applyInitialDelay) {
   phase = applyInitialDelay ? PHASE_INITIAL_DELAY : PHASE_TYPING;
 }
 
+static void startPushTrigger(uint32_t now) {
+  if (running) {
+    return;
+  }
+  running = true;
+  completedRepeats = 0;
+  payloadIndex = 0;
+  sentTokenInRepeat = false;
+  inlineDelayMs = 0;
+  phase = PHASE_TYPING;
+  phaseStartMs = now;
+  lastActionMs = now;
+}
+
 static void toggleRunning(uint32_t now) {
   if (running) {
     running = false;
@@ -273,7 +298,13 @@ static void updateBootsel(uint32_t now) {
   if ((now - lastDebounceMs) >= DEBOUNCE_MS) {
     if (reading != stableBootsel) {
       stableBootsel = reading;
-      if (stableBootsel) {
+      if (config.pushMode) {
+        if (stableBootsel) {
+          startPushTrigger(now);
+        } else if (running && (phase == PHASE_INTERVAL_WAIT)) {
+          running = false;
+        }
+      } else if (stableBootsel) {
         toggleRunning(now);
       }
     }
@@ -670,6 +701,10 @@ static void finishRepetition() {
     running = false;
     return;
   }
+  if (config.pushMode && !stableBootsel) {
+    running = false;
+    return;
+  }
   phase = PHASE_INTERVAL_WAIT;
   phaseStartMs = millis();
 }
@@ -766,6 +801,10 @@ static void updateTyping(uint32_t now) {
       break;
 
     case PHASE_INTERVAL_WAIT:
+      if (config.pushMode && !stableBootsel) {
+        running = false;
+        break;
+      }
       if ((now - phaseStartMs) >= config.intervalMs) {
         payloadIndex = 0;
         sentTokenInRepeat = false;
